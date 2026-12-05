@@ -49,7 +49,7 @@ jobs:
               
               # 2. 定位“纯域名/IP”特征：既没有路径修饰(/, ?)，也不是元素隐藏规则
               #（已废弃“必须以 || 开头”的限制，使非 || 开头的纯域名和 IP 也能被完美剔除）
-              is_pure_domain_or_ip = ('/' not in line) and ('?' not in line) and and (':' not in line) not is_cosmetic
+              is_pure_domain_or_ip = ('/' not in line) and ('?' not in line) and not is_cosmetic
               
               # 3. 反选：如果是纯域名/IP则剔除（返回 False），否则保留（返回 True）
               return not is_pure_domain_or_ip
