@@ -28,7 +28,7 @@ jobs:
           import urllib.request
           from datetime import datetime, timezone
 
-          # 5 个目标规则源
+          # 图中对应的 5 个精确规则源
           SOURCES = [
               ("1_urlhaus.txt", "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-ag.txt"),
               ("2_phishing.txt", "https://malware-filter.gitlab.io/malware-filter/phishing-filter-ag.txt"),
@@ -44,25 +44,25 @@ jobs:
               if not line or line.startswith(('!', '#')) or (line.startswith('[') and line.endswith(']')):
                   return False
               
-              # 化妆品/元素隐藏规则 (##, #@#, #?#, $$) 始终保留
+              # 2. 元素隐藏/化妆品规则 (##, #@#, #?#, $$) 始终保留
               if any(marker in line for marker in ('##', '#@#', '#?#', '$$')):
                   return True
 
-              # 2. 精准剥离协议头和修饰符，判断主体部分
-              # 剥离修饰符 ($ 以后的内容)
+              # 3. 剥离修饰符 ($ 以后的参数)
               target_part = line.split('$')[0]
               
-              # 剥离常见的协议前缀
+              # 4. 剥离常见协议/匹配前缀
               for prefix in ('https://', 'http://', '://', '||'):
                   if target_part.startswith(prefix):
                       target_part = target_part[len(prefix):]
                       break
               
-              # 3. 剔除纯 IP / 纯域名：剥离头部和修饰符后，如果不带路径斜杠 '/' 且不带 '?'，即判定为纯 IP/域名
-              if ('/' not in target_part) and ('?' not in target_part):
-                  return False  # 剔除纯 IP 和纯域名（例如 ://104.128.199.228^$all）
+              # 5. 核心逻辑：只要包含 通配符'*'、路径斜杠'/'、问号'?' 中的任何一个，即视为非纯域名/IP，保留！
+              if any(char in target_part for char in ('*', '/', '?')):
+                  return True
 
-              return True  # 保留带路径的 URL 规则
+              # 不含 '*', '/', '?' 的，全都是纯 IP 或完整域名，全部移除
+              return False
 
           merged_rules = set()
           now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -99,10 +99,10 @@ jobs:
           # 保存合并去重后的总文件
           sorted_merged = sorted(list(merged_rules))
           merged_header = [
-              "! Title: Merged Security Rules (No Pure Domains/IPs)",
+              "! Title: Merged Security Rules (Wildcards & Paths Only)",
               f"! Updated: {now_utc}",
               f"! Total Rules: {len(sorted_merged)}",
-              "! Logic: Stripped protocol/modifiers -> Excluded lines without '/' or '?' in domain body",
+              "! Logic: Retained lines containing '*', '/', '?', or cosmetic markers. Removed pure IPs and exact domains.",
               "!"
           ]
           with open("security_rules.txt", "w", encoding="utf-8") as f:
@@ -135,4 +135,4 @@ jobs:
             4_badware.txt \
             5_antimalware.txt \
             --title "Latest Filtered Security Rules" \
-            --notes "自动构建于 $(date -u +'%Y-%m-%d %H:%M:%S UTC')。已精准剔除带协议头/修饰符的纯 IP 与纯域名项。"
+            --notes "自动构建于 $(date -u +'%Y-%m-%d %H:%M:%S UTC')。保留通配符(*)、路径(/)、参数(?)与元素隐藏规则，已剔除所有纯 IP 与完整域名。"
