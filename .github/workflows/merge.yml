@@ -2,137 +2,498 @@ name: Merge Security Rules
 
 on:
   schedule:
-    # 每天北京时间 08:00 (UTC 0:00) 自动运行
+    # 每天北京时间 08:00（UTC 00:00）自动运行
     - cron: '0 0 * * *'
-  workflow_dispatch: # 支持在 GitHub 页面手动点击运行
+
+  workflow_dispatch:
+
+# 防止定时任务和手动任务同时上传同一个 Release
+concurrency:
+  group: merge-security-rules
+  cancel-in-progress: false
+
+permissions:
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # 当前流程不再执行 git push。
+          # 保留完整历史，避免以后恢复 tag push 时遇到浅克隆问题。
+          fetch-depth: 0
+
+          # 发布使用 GH_TOKEN，不再需要把 Token 留在 .git/config 中
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.x'
+          python-version: '3.12'
 
       - name: Run Rule Processing (Inline Python)
         shell: bash
         run: |
-          cat << 'EOF' > inline_merge.py
-          import urllib.request
-          from datetime import datetime, timezone
+          set -euo pipefail
 
-          # 图中对应的 5 个精确规则源
+          python - <<'PY'
+          #!/usr/bin/env python3
+
+          from __future__ import annotations
+
+          import gzip
+          import http.client
+          import os
+          import sys
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.request
+          import zlib
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+
           SOURCES = [
-              ("1_urlhaus.txt", "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-ag.txt"),
-              ("2_phishing.txt", "https://malware-filter.gitlab.io/malware-filter/phishing-filter-ag.txt"),
-              ("3_scamblocklist.txt", "https://raw.githubusercontent.com/durablenapkin/scamblocklist/master/adguard.txt"),
-              ("4_badware.txt", "https://raw.githubusercontent.com/uBlockOrigin/uAssets/refs/heads/master/filters/badware.txt"),
-              ("5_antimalware.txt", "https://cdn.jsdelivr.net/gh/DandelionSprout/adfilt@master/Alternate%20versions%20Anti-Malware%20List/AntiMalwareAdGuard.txt")
+              (
+                  "1_urlhaus.txt",
+                  "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-ag.txt",
+              ),
+              (
+                  "2_phishing.txt",
+                  "https://malware-filter.gitlab.io/malware-filter/phishing-filter-ag.txt",
+              ),
+              (
+                  "3_scamblocklist.txt",
+                  "https://raw.githubusercontent.com/durablenapkin/scamblocklist/master/adguard.txt",
+              ),
+              (
+                  "4_badware.txt",
+                  "https://raw.githubusercontent.com/uBlockOrigin/uAssets/refs/heads/master/filters/badware.txt",
+              ),
+              (
+                  "5_antimalware.txt",
+                  "https://cdn.jsdelivr.net/gh/DandelionSprout/adfilt@master/"
+                  "Alternate%20versions%20Anti-Malware%20List/AntiMalwareAdGuard.txt",
+              ),
           ]
+
+          TIMEOUT_SECONDS = 30
+          MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
+          MAX_ATTEMPTS = 3
+
+          RETRYABLE_HTTP_CODES = {
+              408,
+              425,
+              429,
+              500,
+              502,
+              503,
+              504,
+          }
+
+          # AdGuard/uBlock 中常见的元素隐藏、脚本和扩展规则标记
+          COSMETIC_MARKERS = (
+              "##",
+              "#@#",
+              "#?#",
+              "#@?#",
+              "#$#",
+              "#@$#",
+              "#%#",
+              "#@%#",
+              "$$",
+          )
+
+          GENERATED_FILES = [
+              Path(filename) for filename, _ in SOURCES
+          ] + [Path("security_rules.txt")]
+
+
+          class DownloadError(RuntimeError):
+              """下载内容不符合预期，不应继续发布。"""
+
+
+          def fetch_text(url: str) -> str:
+              """下载文本，带超时、重试、大小限制和内容校验。"""
+              last_error = None
+
+              for attempt in range(1, MAX_ATTEMPTS + 1):
+                  try:
+                      request = urllib.request.Request(
+                          url,
+                          headers={
+                              "User-Agent": (
+                                  "Mozilla/5.0 "
+                                  "(compatible; merge-security-rules/1.0)"
+                              ),
+                              "Accept": "text/plain, */*;q=0.8",
+                              "Accept-Encoding": "identity",
+                          },
+                      )
+
+                      with urllib.request.urlopen(
+                          request,
+                          timeout=TIMEOUT_SECONDS,
+                      ) as response:
+                          status = response.getcode()
+
+                          if status is not None and not 200 <= status < 300:
+                              raise DownloadError(
+                                  f"HTTP 状态码异常: {status}"
+                              )
+
+                          data = response.read(MAX_DOWNLOAD_BYTES + 1)
+
+                          if len(data) > MAX_DOWNLOAD_BYTES:
+                              raise DownloadError(
+                                  f"下载内容超过限制: "
+                                  f"{MAX_DOWNLOAD_BYTES} bytes"
+                              )
+
+                          encoding = (
+                              response.headers.get("Content-Encoding") or ""
+                          ).lower().strip()
+
+                          if encoding == "gzip":
+                              data = gzip.decompress(data)
+                          elif encoding == "deflate":
+                              data = zlib.decompress(data)
+                          elif encoding not in ("", "identity"):
+                              raise DownloadError(
+                                  f"不支持的 Content-Encoding: {encoding}"
+                              )
+
+                          if len(data) > MAX_DOWNLOAD_BYTES:
+                              raise DownloadError(
+                                  f"解压后内容超过限制: "
+                                  f"{MAX_DOWNLOAD_BYTES} bytes"
+                              )
+
+                          charset = (
+                              response.headers.get_content_charset()
+                              or "utf-8"
+                          )
+
+                          try:
+                              text = data.decode(
+                                  charset,
+                                  errors="strict",
+                              )
+                          except (LookupError, UnicodeError) as exc:
+                              raise DownloadError(
+                                  f"无法使用字符集 {charset} 解码内容"
+                              ) from exc
+
+                          # 去掉 UTF-8 BOM
+                          if text.startswith("\ufeff"):
+                              text = text[1:]
+
+                          if not text.strip():
+                              raise DownloadError("下载内容为空")
+
+                          # 防止 CDN 返回错误页面，但 HTTP 状态码仍然是 200
+                          prefix = text.lstrip()[:100].lower()
+
+                          if prefix.startswith(("<html", "<!doctype html")):
+                              raise DownloadError(
+                                  "下载到的是 HTML 页面，不是规则文件"
+                              )
+
+                          return text
+
+                  except urllib.error.HTTPError as exc:
+                      last_error = exc
+
+                      # 404、403 等错误通常重试没有意义
+                      if exc.code not in RETRYABLE_HTTP_CODES:
+                          break
+
+                  except DownloadError as exc:
+                      last_error = exc
+                      break
+
+                  except (
+                      urllib.error.URLError,
+                      TimeoutError,
+                      OSError,
+                      ValueError,
+                      LookupError,
+                      EOFError,
+                      http.client.HTTPException,
+                      zlib.error,
+                  ) as exc:
+                      last_error = exc
+
+                  if attempt < MAX_ATTEMPTS:
+                      delay = min(2 ** attempt, 30)
+
+                      print(
+                          f"下载失败，第 {attempt}/{MAX_ATTEMPTS} 次，"
+                          f"{delay} 秒后重试: {exc}",
+                          file=sys.stderr,
+                      )
+
+                      time.sleep(delay)
+
+              raise RuntimeError(
+                  f"下载失败: {url}，最后错误: {last_error!r}"
+              ) from last_error
+
+
+          def is_cosmetic_rule(line: str) -> bool:
+              """判断是否包含元素隐藏、脚本或扩展规则标记。"""
+              if line.startswith("#"):
+                  # 只有以合法 cosmetic marker 开头的 # 行才保留，
+                  # 避免把普通 # 注释误判成规则。
+                  return line.startswith(COSMETIC_MARKERS)
+
+              return any(marker in line for marker in COSMETIC_MARKERS)
+
 
           def is_valid_rule(line: str) -> bool:
               line = line.strip()
-              
-              # 1. 移除注释、! 行、空行、[Adblock Plus] 头部
-              if not line or line.startswith(('!', '#')) or (line.startswith('[') and line.endswith(']')):
+
+              # 注释和空行
+              if not line or line.startswith("!"):
                   return False
-              
-              # 2. 元素隐藏/化妆品规则 (##, #@#, #?#, $$) 始终保留
-              if any(marker in line for marker in ('##', '#@#', '#?#', '$$')):
+
+              # 元素隐藏/化妆品规则优先判断
+              if is_cosmetic_rule(line):
                   return True
 
-              # 3. 剥离修饰符 ($ 以后的参数)
-              target_part = line.split('$')[0]
-              
-              # 4. 剥离常见协议/匹配前缀
-              for prefix in ('https://', 'http://', '://', '||'):
-                  if target_part.startswith(prefix):
-                      target_part = target_part[len(prefix):]
+              # [Adblock Plus] 等头部
+              if line.startswith("[") and line.endswith("]"):
+                  return False
+
+              # 普通 # 注释
+              if line.startswith("#"):
+                  return False
+
+              # 剥离修饰符
+              target_part = line.split("$", 1)[0].strip()
+
+              # 剥离常见协议和匹配前缀
+              while True:
+                  for prefix in (
+                      "||",
+                      "https://",
+                      "http://",
+                      "://",
+                  ):
+                      if target_part.startswith(prefix):
+                          target_part = target_part[len(prefix):]
+                          break
+                  else:
                       break
-              
-              # 5. 核心逻辑：只要包含 通配符'*'、路径斜杠'/'、问号'?' 中的任何一个，即视为非纯域名/IP，保留！
-              if any(char in target_part for char in ('*', '/', '?')):
-                  return True
 
-              # 不含 '*', '/', '?' 的，全都是纯 IP 或完整域名，全部移除
-              return False
+              # 包含通配符、路径或参数时保留
+              return any(
+                  char in target_part
+                  for char in ("*", "/", "?")
+              )
 
-          merged_rules = set()
-          now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-          for filename, url in SOURCES:
-              print(f"正在下载并处理: {url}")
+          def atomic_write(path: Path, lines: list[str]) -> None:
+              """先写临时文件，再原子替换目标文件。"""
+              path.parent.mkdir(parents=True, exist_ok=True)
+              tmp_path = None
+
               try:
-                  req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-                  with urllib.request.urlopen(req, timeout=30) as response:
-                      content = response.read().decode('utf-8', errors='ignore')
-                      
-                      file_rules = set()
-                      for line in content.splitlines():
-                          if is_valid_rule(line):
-                              cleaned_line = line.strip()
-                              file_rules.add(cleaned_line)
-                              merged_rules.add(cleaned_line)
-                      
-                      # 保存单个处理后的中间文件
-                      sorted_file_rules = sorted(list(file_rules))
-                      file_header = [
-                          f"! Title: Filtered {filename}",
-                          f"! Updated: {now_utc}",
-                          f"! Total Rules: {len(sorted_file_rules)}",
-                          "!"
-                      ]
-                      with open(filename, "w", encoding="utf-8") as f:
-                          f.write("\n".join(file_header + sorted_file_rules))
-                      print(f"  └─ 已保存中间文件 {filename}，共 {len(sorted_file_rules)} 条规则。")
+                  with tempfile.NamedTemporaryFile(
+                      mode="w",
+                      encoding="utf-8",
+                      newline="\n",
+                      dir=str(path.parent),
+                      prefix=f".{path.name}.",
+                      delete=False,
+                  ) as tmp_file:
+                      tmp_path = Path(tmp_file.name)
+                      tmp_file.write("\n".join(lines))
+                      tmp_file.write("\n")
+                      tmp_file.flush()
+                      os.fsync(tmp_file.fileno())
 
-              except Exception as e:
-                  print(f"  └─ 处理失败: {e}")
+                  os.replace(tmp_path, path)
 
-          # 保存合并去重后的总文件
-          sorted_merged = sorted(list(merged_rules))
-          merged_header = [
-              "! Title: Merged Security Rules (Wildcards & Paths Only)",
-              f"! Updated: {now_utc}",
-              f"! Total Rules: {len(sorted_merged)}",
-              "! Logic: Retained lines containing '*', '/', '?', or cosmetic markers. Removed pure IPs and exact domains.",
-              "!"
-          ]
-          with open("security_rules.txt", "w", encoding="utf-8") as f:
-              f.write("\n".join(merged_header + sorted_merged))
+              except BaseException:
+                  if tmp_path is not None:
+                      tmp_path.unlink(missing_ok=True)
+                  raise
 
-          print(f"\n✅ 处理完成！总合并文件 security_rules.txt 已生成，共 {len(sorted_merged)} 条规则。")
-          EOF
-          
-          python inline_merge.py
 
-      - name: Create Tag and Push to Release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          def make_header(title, count, now, source=None):
+              lines = [
+                  f"! Title: {title}",
+                  f"! Updated: {now}",
+                  f"! Total Rules: {count}",
+              ]
+
+              if source:
+                  lines.append(f"! Source: {source}")
+
+              lines.append("!")
+              return lines
+
+
+          def main() -> int:
+              # 防止上一次运行留下的旧文件被误发布
+              for path in GENERATED_FILES:
+                  path.unlink(missing_ok=True)
+
+              now_utc = datetime.now(timezone.utc).strftime(
+                  "%Y-%m-%d %H:%M:%S UTC"
+              )
+
+              merged_rules = set()
+              processed_sources = []
+
+              # 先下载并处理全部源，全部成功后才写文件
+              for filename, url in SOURCES:
+                  print(f"正在下载并处理: {url}")
+
+                  content = fetch_text(url)
+
+                  file_rules = set()
+
+                  for raw_line in content.splitlines():
+                      line = raw_line.strip()
+
+                      if is_valid_rule(line):
+                          file_rules.add(line)
+
+                  if not file_rules:
+                      raise RuntimeError(
+                          f"{filename} 没有解析出任何有效规则"
+                      )
+
+                  sorted_rules = sorted(file_rules)
+
+                  processed_sources.append(
+                      (filename, url, sorted_rules)
+                  )
+
+                  merged_rules.update(file_rules)
+
+                  print(
+                      f"  └─ {filename}: "
+                      f"{len(sorted_rules)} 条规则"
+                  )
+
+              if not merged_rules:
+                  raise RuntimeError("合并后没有任何有效规则")
+
+              # 所有下载成功后再写中间文件
+              for filename, url, rules in processed_sources:
+                  header = make_header(
+                      f"Filtered {filename}",
+                      len(rules),
+                      now_utc,
+                      source=url,
+                  )
+
+                  atomic_write(
+                      Path(filename),
+                      header + rules,
+                  )
+
+              sorted_merged = sorted(merged_rules)
+
+              merged_header = [
+                  "! Title: Merged Security Rules "
+                  "(Wildcards & Paths Only)",
+                  f"! Updated: {now_utc}",
+                  f"! Total Rules: {len(sorted_merged)}",
+                  (
+                      "! Logic: Retained lines containing '*', '/', '?', "
+                      "or cosmetic markers. "
+                      "Removed pure IPs and exact domains."
+                  ),
+                  "!",
+              ]
+
+              atomic_write(
+                  Path("security_rules.txt"),
+                  merged_header + sorted_merged,
+              )
+
+              print(
+                  f"\n处理完成，security_rules.txt 共 "
+                  f"{len(sorted_merged)} 条规则。"
+              )
+
+              return 0
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          PY
+
+      - name: Verify generated files
+        shell: bash
         run: |
-          git config --local user.name "github-actions[bot]"
-          git config --local user.email "github-actions[bot]@users.noreply.github.com"
-          
-          gh release delete latest --yes || true
-          git tag -d latest || true
-          git push --delete origin latest || true
-          
-          git tag latest
-          git push origin latest
-          
-          gh release create latest \
+          set -euo pipefail
+
+          for file in \
             security_rules.txt \
             1_urlhaus.txt \
             2_phishing.txt \
             3_scamblocklist.txt \
             4_badware.txt \
-            5_antimalware.txt \
-            --title "Latest Filtered Security Rules" \
-            --notes "自动构建于 $(date -u +'%Y-%m-%d %H:%M:%S UTC')。保留通配符(*)、路径(/)、参数(?)与元素隐藏规则，已剔除所有纯 IP 与完整域名。"
+            5_antimalware.txt
+          do
+            test -s "$file"
+          done
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          tag="latest"
+          notes_file="$(mktemp)"
+          trap 'rm -f "$notes_file"' EXIT
+
+          {
+            printf '自动构建于 %s。\n' \
+              "$(date -u +'%Y-%m-%d %H:%M:%S UTC')"
+            printf '%s\n' \
+              '保留通配符(*)、路径(/)、参数(?)与元素隐藏规则，已剔除纯 IP 与完整域名。'
+          } > "$notes_file"
+
+          assets=(
+            security_rules.txt
+            1_urlhaus.txt
+            2_phishing.txt
+            3_scamblocklist.txt
+            4_badware.txt
+            5_antimalware.txt
+          )
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag 已存在，覆盖上传资产。"
+
+            gh release upload "$tag" "${assets[@]}" --clobber
+
+            gh release edit "$tag" \
+              --title "Latest Filtered Security Rules" \
+              --notes-file "$notes_file"
+          else
+            echo "Release $tag 不存在，创建 Release。"
+
+            # 不使用 --verify-tag：
+            # 如果 latest tag 不存在，GitHub 会根据 TARGET_SHA 自动创建。
+            gh release create "$tag" "${assets[@]}" \
+              --target "$TARGET_SHA" \
+              --title "Latest Filtered Security Rules" \
+              --notes-file "$notes_file"
+          fi
